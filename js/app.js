@@ -528,6 +528,10 @@ let cameraStream = null;
 let recognition = null;
 let isRecording = false;
 let voiceOutputEnabled = true;
+let speechVoicesReady = false;
+let currentAudio = null;
+let currentObjectUrl = null;
+const ttsAudioCache = new Map();
 
 function initVoiceControls() {
   const voiceInputBtn = document.getElementById('voiceInputBtn');
@@ -539,7 +543,7 @@ function initVoiceControls() {
       voiceInputBtn.style.display = 'none';
     } else {
       recognition = new SpeechRecognition();
-      recognition.lang = 'fr-FR';
+      recognition.lang = 'ar-MA';
       recognition.interimResults = true;
       recognition.maxAlternatives = 1;
 
@@ -587,23 +591,185 @@ function initVoiceControls() {
       voiceOutputEnabled = !voiceOutputEnabled;
       voiceOutputBtn.classList.toggle('active', voiceOutputEnabled);
       voiceOutputBtn.title = voiceOutputEnabled ? 'Lecture vocale activée' : 'Lecture vocale désactivée';
-      if (!voiceOutputEnabled && window.speechSynthesis) {
-        window.speechSynthesis.cancel();
+      if (!voiceOutputEnabled) stopSpeechOutput();
+    });
+  }
+
+  if (window.speechSynthesis) {
+    const markReady = () => { speechVoicesReady = true; };
+    window.speechSynthesis.onvoiceschanged = markReady;
+    window.speechSynthesis.getVoices();
+    markReady();
+  }
+}
+
+function stopSpeechOutput() {
+  if (window.speechSynthesis) window.speechSynthesis.cancel();
+  if (currentAudio) {
+    try {
+      currentAudio.pause();
+      currentAudio.currentTime = 0;
+    } catch (_err) {}
+    currentAudio = null;
+  }
+  if (currentObjectUrl) {
+    try { URL.revokeObjectURL(currentObjectUrl); } catch (_err) {}
+    currentObjectUrl = null;
+  }
+}
+
+function detectSpeechLang(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return 'fr-FR';
+  if (/[؀-ۿ]/.test(clean)) return 'ar-MA';
+  if (/\b(wach|bghit|machi|mzyan|khdam|safi|mzyana|darija|mgharba|allah|inchallah|wakha)\b/i.test(clean)) return 'ar-MA';
+  return 'fr-FR';
+}
+
+function prepareTextForSpeech(text) {
+  return String(text || '')
+    .replace(/\*\*/g, '')
+    .replace(/`/g, '')
+    .replace(/\bTPE\b/g, 'té pé é')
+    .replace(/\bAPOS\b/gi, 'a posse')
+    .replace(/\bDOMS\b/gi, 'doms')
+    .replace(/\bWi-?Fi\b/gi, 'waï faï')
+    .replace(/\bVPN\b/gi, 'vé pé enne')
+    .replace(/\bIT\b/g, 'informatique')
+    .replace(/0522\s*677\s*766/g, 'zéro cinq vingt-deux, six soixante-dix-sept, sept cent soixante-six')
+    .replace(/([:;])/g, '. ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function splitSpeechText(text, maxLength = 180) {
+  const parts = [];
+  const clean = String(text || '').trim();
+  if (!clean) return parts;
+  const sentences = clean.split(/(?<=[.!?\n])\s+/).filter(Boolean);
+  let buffer = '';
+
+  sentences.forEach((sentence) => {
+    const s = sentence.trim();
+    if (!s) return;
+    if ((buffer + ' ' + s).trim().length <= maxLength) {
+      buffer = (buffer + ' ' + s).trim();
+    } else {
+      if (buffer) parts.push(buffer);
+      if (s.length <= maxLength) {
+        buffer = s;
+      } else {
+        const words = s.split(/\s+/);
+        let wordBuffer = '';
+        words.forEach((word) => {
+          if ((wordBuffer + ' ' + word).trim().length <= maxLength) {
+            wordBuffer = (wordBuffer + ' ' + word).trim();
+          } else {
+            if (wordBuffer) parts.push(wordBuffer);
+            wordBuffer = word;
+          }
+        });
+        buffer = wordBuffer;
       }
+    }
+  });
+
+  if (buffer) parts.push(buffer);
+  return parts;
+}
+
+function pickBestVoice(lang) {
+  if (!window.speechSynthesis) return null;
+  const voices = window.speechSynthesis.getVoices() || [];
+  if (!voices.length) return null;
+
+  const wanted = lang === 'ar-MA'
+    ? ['ar-MA', 'ar_MA', 'ar-SA', 'ar-EG', 'ar', 'fr-FR', 'fr']
+    : ['fr-FR', 'fr_MA', 'fr-CA', 'fr', 'ar-MA', 'ar'];
+
+  for (const prefix of wanted) {
+    const exact = voices.find((voice) => voice.lang === prefix);
+    if (exact) return exact;
+    const starts = voices.find((voice) => (voice.lang || '').toLowerCase().startsWith(prefix.toLowerCase()));
+    if (starts) return starts;
+  }
+
+  return voices[0] || null;
+}
+
+async function fetchServerTtsAudio(text, lang) {
+  const cacheKey = `${lang}::${text}`;
+  if (ttsAudioCache.has(cacheKey)) return ttsAudioCache.get(cacheKey);
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 15000);
+
+  try {
+    const res = await fetch('/.netlify/functions/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, lang }),
+      signal: controller.signal
+    });
+
+    if (!res.ok) return null;
+
+    const data = await res.json().catch(() => null);
+    if (!data?.audioBase64 || !data?.mimeType) return null;
+    ttsAudioCache.set(cacheKey, data);
+    return data;
+  } catch (_err) {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function playBrowserSpeech(text, lang) {
+  if (!window.speechSynthesis) return;
+  const chunks = splitSpeechText(text);
+  if (!chunks.length) return;
+
+  stopSpeechOutput();
+  const voice = pickBestVoice(lang);
+
+  for (const chunk of chunks) {
+    await new Promise((resolve) => {
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      utterance.lang = voice?.lang || lang;
+      if (voice) utterance.voice = voice;
+      utterance.rate = lang === 'ar-MA' ? 0.92 : 0.98;
+      utterance.pitch = 1;
+      utterance.onend = () => resolve();
+      utterance.onerror = () => resolve();
+      window.speechSynthesis.speak(utterance);
     });
   }
 }
 
-function speakText(text) {
-  if (!voiceOutputEnabled || !window.speechSynthesis) return;
-  const clean = String(text || '').replace(/\*\*/g, '').trim();
+async function speakText(text) {
+  if (!voiceOutputEnabled) return;
+  const clean = prepareTextForSpeech(text);
   if (!clean) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(clean);
-  utterance.lang = /[؀-ۿ]/.test(clean) ? 'ar-MA' : 'fr-FR';
-  utterance.rate = 1;
-  utterance.pitch = 1;
-  window.speechSynthesis.speak(utterance);
+
+  const lang = detectSpeechLang(clean);
+  stopSpeechOutput();
+
+  const remoteAudio = await fetchServerTtsAudio(clean, lang);
+  if (remoteAudio?.audioBase64 && remoteAudio?.mimeType) {
+    const audioBytes = Uint8Array.from(atob(remoteAudio.audioBase64), (char) => char.charCodeAt(0));
+    const blob = new Blob([audioBytes], { type: remoteAudio.mimeType });
+    currentObjectUrl = URL.createObjectURL(blob);
+    currentAudio = new Audio(currentObjectUrl);
+    try {
+      await currentAudio.play();
+      return;
+    } catch (_err) {
+      stopSpeechOutput();
+    }
+  }
+
+  await playBrowserSpeech(clean, lang);
 }
 
 const FLOW_DEFINITIONS = {
