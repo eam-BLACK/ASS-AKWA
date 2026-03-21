@@ -1,6 +1,9 @@
 [build]
   functions = "netlify/functions"
 
+[build.environment]
+  NODE_VERSION = "20"
+
 # Prevent CDN from caching the service worker, HTML, and data files
 # so browsers always detect SW updates automatically on each deploy.
 
